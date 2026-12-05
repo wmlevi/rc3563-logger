@@ -1,0 +1,12 @@
+№	 Дата/час	Напруга, В	Опір, мОм
+
+
+function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var data = JSON.parse(e.postData.contents);
+  sheet.appendRow([data.num, data.time, Number(data.voltage), Number(data.resistance)]);
+  return ContentService.createTextOutput("OK");
+}
+
+
+python rc3563_logger.py
