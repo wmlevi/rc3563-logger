@@ -12,8 +12,15 @@ import serial
 COM_PORT = "COM3"  # <-- Вкажіть ваш COM-порт із Диспетчера пристроїв (наприклад, COM3, COM4)
 BAUD_RATE = 115200
 CSV_FILE = "18650_log.csv"
-WEBAPP_URL = "ВСТАВТЕ_СЮДИ_ПОСИЛАННЯ_APPS_SCRIPT"  # <-- Вставте URL /exec (або залиште як є, якщо потрібен тільки CSV/Excel)
+WEBAPP_URL = ""  # <-- Вставте URL /exec (або залиште як є, якщо потрібен тільки CSV/Excel)
 STABILIZE_SEC = 1.2  # пауза для стабілізації показань після вставки акумулятора
+
+# === КОНТРОЛЬ ВІДХИЛЕНЬ (ЗА МЕЖАМИ ПАРТІЇ) ===
+CHECK_LIMITS = True      # True = вмикати тривожний сигнал при відхиленні, False = вимкнути
+MIN_VOLTAGE = 4.12       # Мінімальна допустима напруга, В (партія після заряду: 4.1662–4.1912 В)
+MAX_VOLTAGE = 4.21       # Максимальна допустима напруга, В
+MIN_RESISTANCE = 22.0    # Мінімальний допустимий опір, мОм (партія після заряду: 23.445–23.996 мОм)
+MAX_RESISTANCE = 25.5    # Максимальний допустимий опір, мОм
 
 
 def read_packet(ser):
@@ -77,6 +84,29 @@ def send_to_sheets_async(num, ts, v, r_mohm):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def check_cell_limits(v, r_mohm):
+    """Повертає список причин відхилення або порожній список, якщо банка в нормі."""
+    reasons = []
+    if v < MIN_VOLTAGE:
+        reasons.append(f"низька напруга {v:.4f} V (< {MIN_VOLTAGE} V)")
+    elif v > MAX_VOLTAGE:
+        reasons.append(f"висока напруга {v:.4f} V (> {MAX_VOLTAGE} V)")
+
+    if r_mohm < MIN_RESISTANCE:
+        reasons.append(f"низький опір {r_mohm:.3f} mΩ (< {MIN_RESISTANCE} mΩ)")
+    elif r_mohm > MAX_RESISTANCE:
+        reasons.append(f"високий опір {r_mohm:.3f} mΩ (> {MAX_RESISTANCE} mΩ)")
+
+    return reasons
+
+
+def play_alarm_beep():
+    """Тривожний потрійний сигнал, якщо акумулятор виходить за межі партії."""
+    for _ in range(3):
+        winsound.Beep(2200, 180)
+        time.sleep(0.08)
+
+
 def main():
     last_num = 0
     if os.path.isfile(CSV_FILE):
@@ -88,6 +118,9 @@ def main():
     cell_num = int(user_in) if user_in.isdigit() else 1
 
     print(f"Підключення до {COM_PORT}... Починаємо з #{cell_num}. Вставляйте акумулятор 18650 у тримач.")
+    if CHECK_LIMITS:
+        print(f"Контроль меж: {MIN_VOLTAGE}–{MAX_VOLTAGE} V | {MIN_RESISTANCE}–{MAX_RESISTANCE} mΩ")
+
     with serial.Serial(COM_PORT, BAUD_RATE, timeout=1) as ser:
         ser.reset_input_buffer()
         waiting_removal = False
@@ -114,8 +147,14 @@ def main():
                 v, r_mohm = res2
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 save_csv(cell_num, ts, v, r_mohm)
-                print(f"[#{cell_num}] {ts} | {v:.4f} V | {r_mohm:.3f} mΩ (CSV збережено)")
-                winsound.Beep(1200, 150)
+
+                reasons = check_cell_limits(v, r_mohm) if CHECK_LIMITS else []
+                if reasons:
+                    print(f"[#{cell_num}] {ts} | {v:.4f} V | {r_mohm:.3f} mΩ | !!! УВАГА: {', '.join(reasons)} !!!")
+                    play_alarm_beep()
+                else:
+                    print(f"[#{cell_num}] {ts} | {v:.4f} V | {r_mohm:.3f} mΩ (CSV збережено)")
+                    winsound.Beep(1200, 150)
 
                 send_to_sheets_async(cell_num, ts, v, r_mohm)
 
