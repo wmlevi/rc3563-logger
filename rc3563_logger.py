@@ -1,4 +1,7 @@
 import csv
+import json
+import math
+from pathlib import Path
 import os
 import struct
 import threading
@@ -12,15 +15,113 @@ import serial
 COM_PORT = "COM3"  # <-- Вкажіть ваш COM-порт із Диспетчера пристроїв (наприклад, COM3, COM4)
 BAUD_RATE = 115200
 CSV_FILE = "18650_log.csv"
-WEBAPP_URL = ""  # <-- Вставте URL /exec (або залиште як є, якщо потрібен тільки CSV/Excel)
+WEBAPP_URL = ""  # Власний URL /exec; порожньо для CSV
 STABILIZE_SEC = 1.2  # пауза для стабілізації показань після вставки акумулятора
 
-# === КОНТРОЛЬ ВІДХИЛЕНЬ (ЗА МЕЖАМИ ПАРТІЇ) ===
-CHECK_LIMITS = True      # True = вмикати тривожний сигнал при відхиленні, False = вимкнути
-MIN_VOLTAGE = 4.12       # Мінімальна допустима напруга, В (партія після заряду: 4.1662–4.1912 В)
-MAX_VOLTAGE = 4.21       # Максимальна допустима напруга, В
-MIN_RESISTANCE = 22.0    # Мінімальний допустимий опір, мОм (партія після заряду: 23.445–23.996 мОм)
-MAX_RESISTANCE = 25.5    # Максимальний допустимий опір, мОм
+VERSION = "1.2"
+PRESETS_FILE = Path(__file__).resolve().with_name("presets.json")
+PRESENCE_THRESHOLD = 0.5
+DEFAULT_PRESET = {'name': 'Lishen / TerraE 3000 — після першого заряджання', 'min_voltage': 4.165, 'max_voltage': 4.21, 'min_resistance': 24.0, 'max_resistance': 26.2}
+
+
+def validate_preset(p):
+    if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"].strip():
+        raise ValueError("Пресет повинен мати назву.")
+    for k in ("min_voltage", "max_voltage", "min_resistance", "max_resistance"):
+        x = p.get(k)
+        if type(x) not in (float, int) or not math.isfinite(x) or x < 0:
+            raise ValueError(f"Некоректне значення {k} у пресеті {p['name']}.")
+    if p["min_voltage"] > p["max_voltage"] or p["min_resistance"] > p["max_resistance"]:
+        raise ValueError("Мінімальна межа не може бути більшою за максимальну.")
+    return p
+
+
+def save_presets(presets):
+    names = set()
+    for p in presets:
+        validate_preset(p)
+        key = p["name"].strip().casefold()
+        if key in names:
+            raise ValueError("Назви пресетів повинні бути унікальними.")
+        names.add(key)
+    temporary = PRESETS_FILE.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(presets, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(PRESETS_FILE)
+
+
+def load_presets():
+    if not PRESETS_FILE.exists():
+        save_presets([DEFAULT_PRESET.copy()])
+    presets = json.loads(PRESETS_FILE.read_text(encoding="utf-8-sig"))
+    if not isinstance(presets, list):
+        raise ValueError("presets.json має містити список пресетів.")
+    names = set()
+    for p in presets:
+        validate_preset(p)
+        name = p["name"].strip().casefold()
+        if name in names:
+            raise ValueError("У presets.json повторюються назви пресетів.")
+        names.add(name)
+    return presets
+
+
+def input_preset(old=None):
+    old = old or {}
+    name = input(f"Назва [{old.get('name', '')}]: ").strip() or old.get("name", "")
+    preset = {"name": name}
+    for key, label in (
+        ("min_voltage", "Мінімальна напруга, В"),
+        ("max_voltage", "Максимальна напруга, В"),
+        ("min_resistance", "Мінімальний опір, мОм"),
+        ("max_resistance", "Максимальний опір, мОм"),
+    ):
+        while True:
+            value = input(f"{label} [{old.get(key, '')}]: ").strip().replace(",", ".")
+            try:
+                x = float(value) if value else old[key]
+                if not math.isfinite(x) or x < 0:
+                    raise ValueError
+                preset[key] = x
+                break
+            except (ValueError, KeyError):
+                print("Введіть невід’ємне число.")
+    return validate_preset(preset)
+
+
+def choose_preset():
+    presets = load_presets()
+    while True:
+        print(f"\nRC3563 Logger v{VERSION} — вибір пресету")
+        for i, p in enumerate(presets, 1):
+            print(f"{i}. {p['name']} | {p['min_voltage']:.3f}–{p['max_voltage']:.3f} V | "
+                  f"{p['min_resistance']:.1f}–{p['max_resistance']:.1f} mΩ")
+        print("N. Створити новий пресет")
+        print("E. Редагувати пресет")
+        print("0. Без контролю меж (контроль полярності залишається)")
+        value = input("Ваш вибір [Enter = 1]: ").strip().casefold()
+        if not value and presets:
+            return presets[0]
+        if value == "0":
+            return None
+        if value.isdigit() and 1 <= int(value) <= len(presets):
+            return presets[int(value)-1]
+        try:
+            if value in ("n", "н"):
+                candidate = presets + [input_preset()]
+                save_presets(candidate)
+                presets = candidate
+            elif value in ("e", "е"):
+                idx = int(input("Номер пресету для редагування: ")) - 1
+                if idx < 0 or idx >= len(presets):
+                    raise ValueError("Невірний номер пресету.")
+                candidate = presets.copy()
+                candidate[idx] = input_preset(presets[idx])
+                save_presets(candidate)
+                presets = candidate
+            else:
+                print("Оберіть номер або команду N/E/0.")
+        except (ValueError, OSError) as exc:
+            print(f"Пресет не змінено: {exc}")
 
 
 def read_packet(ser):
@@ -84,20 +185,27 @@ def send_to_sheets_async(num, ts, v, r_mohm):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def check_cell_limits(v, r_mohm):
-    """Повертає список причин відхилення або порожній список, якщо банка в нормі."""
+def check_cell_limits(v, r_mohm, preset):
+    if preset is None:
+        return []
     reasons = []
-    if v < MIN_VOLTAGE:
-        reasons.append(f"низька напруга {v:.4f} V (< {MIN_VOLTAGE} V)")
-    elif v > MAX_VOLTAGE:
-        reasons.append(f"висока напруга {v:.4f} V (> {MAX_VOLTAGE} V)")
-
-    if r_mohm < MIN_RESISTANCE:
-        reasons.append(f"низький опір {r_mohm:.3f} mΩ (< {MIN_RESISTANCE} mΩ)")
-    elif r_mohm > MAX_RESISTANCE:
-        reasons.append(f"високий опір {r_mohm:.3f} mΩ (> {MAX_RESISTANCE} mΩ)")
-
+    lo, hi = preset["min_voltage"], preset["max_voltage"]
+    if v < lo:
+        reasons.append(f"низька напруга {v:.4f} V (< {lo} V)")
+    elif v > hi:
+        reasons.append(f"висока напруга {v:.4f} V (> {hi} V)")
+    lo, hi = preset["min_resistance"], preset["max_resistance"]
+    if r_mohm < lo:
+        reasons.append(f"низький опір {r_mohm:.3f} mΩ (< {lo} mΩ)")
+    elif r_mohm > hi:
+        reasons.append(f"високий опір {r_mohm:.3f} mΩ (> {hi} mΩ)")
     return reasons
+
+
+def play_polarity_alarm(v, cell_num):
+    print(f"!!! ПЕРЕПЛУТАНА ПОЛЯРНІСТЬ [#{cell_num}]: {v:.4f} V. "
+          "Вимір не записано — перевстановіть акумулятор правильно.")
+    winsound.Beep(1600, 1000)
 
 
 def play_alarm_beep():
@@ -108,6 +216,11 @@ def play_alarm_beep():
 
 
 def main():
+    try:
+        preset = choose_preset()
+    except (OSError, ValueError) as exc:
+        print(f"Не вдалося відкрити пресети: {exc}. Перевірте presets.json.")
+        return
     last_num = 0
     if os.path.isfile(CSV_FILE):
         with open(CSV_FILE, "r", encoding="utf-8-sig") as f:
@@ -118,12 +231,17 @@ def main():
     cell_num = int(user_in) if user_in.isdigit() else 1
 
     print(f"Підключення до {COM_PORT}... Починаємо з #{cell_num}. Вставляйте акумулятор 18650 у тримач.")
-    if CHECK_LIMITS:
-        print(f"Контроль меж: {MIN_VOLTAGE}–{MAX_VOLTAGE} V | {MIN_RESISTANCE}–{MAX_RESISTANCE} mΩ")
+    if preset is not None:
+        print(f"Пресет: {preset['name']}")
+        print(f"Контроль меж: {preset['min_voltage']:.3f}–{preset['max_voltage']:.3f} V | "
+              f"{preset['min_resistance']:.1f}–{preset['max_resistance']:.1f} mΩ")
+    else:
+        print("Контроль меж вимкнений; контроль полярності активний.")
 
     with serial.Serial(COM_PORT, BAUD_RATE, timeout=1) as ser:
         ser.reset_input_buffer()
         waiting_removal = False
+        reverse_warned = False
 
         while True:
             res = read_packet(ser)
@@ -131,7 +249,15 @@ def main():
                 continue
             v, r_mohm = res
 
-            if r_mohm is None or v is None or v < 0.5:
+            if v is not None and v <= -PRESENCE_THRESHOLD:
+                if not reverse_warned:
+                    play_polarity_alarm(v, cell_num)
+                    reverse_warned = True
+                # Не вважаємо від’ємну напругу порожнім тримачем.
+                continue
+            reverse_warned = False
+
+            if r_mohm is None or v is None or v < PRESENCE_THRESHOLD:
                 if waiting_removal:
                     print("-> Тримач порожній, готово до наступного 18650.")
                     waiting_removal = False
@@ -141,14 +267,21 @@ def main():
                 time.sleep(STABILIZE_SEC)
                 ser.reset_input_buffer()
                 res2 = read_packet(ser)
-                if not res2 or res2[1] is None or res2[0] is None or res2[0] < 0.5:
+                if not res2:
+                    continue
+                if res2[0] is not None and res2[0] <= -PRESENCE_THRESHOLD:
+                    if not reverse_warned:
+                        play_polarity_alarm(res2[0], cell_num)
+                        reverse_warned = True
+                    continue
+                if res2[1] is None or res2[0] is None or res2[0] < PRESENCE_THRESHOLD:
                     continue
 
                 v, r_mohm = res2
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 save_csv(cell_num, ts, v, r_mohm)
 
-                reasons = check_cell_limits(v, r_mohm) if CHECK_LIMITS else []
+                reasons = check_cell_limits(v, r_mohm, preset)
                 if reasons:
                     print(f"[#{cell_num}] {ts} | {v:.4f} V | {r_mohm:.3f} mΩ | !!! УВАГА: {', '.join(reasons)} !!!")
                     play_alarm_beep()
